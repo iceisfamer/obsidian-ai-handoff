@@ -1,6 +1,10 @@
 # Validation and beta limits
 
-Date: 2026-11-24 · AI Handoff 0.3.0 · author: cybrea
+Date: 2026-11-29 · AI Handoff 0.5.0 · author: cybrea
+
+## Current release coverage
+
+The 0.5.0 release adds local Skills, context recovery, selectable/copyable answers and explicit Obsidian/Google exports. The full lint, typecheck, 36-test and build pipeline is rerun for publication. See [Skills validation](SKILLS_VALIDATION.md) and [live export validation](EXPORT_VALIDATION.md) for current native evidence, including real Google consent, conversion, editing, image preservation, token renewal and duplicate-save checks. The following 0.3.0 results are retained as dated baseline evidence, not represented as a new backend run.
 
 ## Automated checks on 0.3.0
 

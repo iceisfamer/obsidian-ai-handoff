@@ -1,22 +1,28 @@
-import { App, Component, FileSystemAdapter, ItemView, MarkdownRenderer, MarkdownView, Menu, Notice, Plugin, PluginSettingTab, Setting, TFile, WorkspaceLeaf, type SettingDefinitionItem, setIcon } from 'obsidian';
+import { App, Component, FileSystemAdapter, ItemView, MarkdownRenderer, MarkdownView, Menu, Notice, Plugin, PluginSettingTab, Setting, TFile, WorkspaceLeaf, type SettingDefinitionItem, setIcon, requestUrl } from 'obsidian';
 import { EditorView } from '@codemirror/view';
 import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { CodexBackend, findCodex } from './codex';
 import { GeminiBackend, findGemini } from './gemini';
 import { buildTurn, makeConversation, selectQuote } from './conversation';
+import { resolveSkills } from './skills';
+import { answerTitle, createAnswerNote, answerDocx } from './export-document';
+import { loadExportImage } from './export-images';
+import { GoogleDocsClient, type GoogleCredentials } from './google-docs';
+import { GoogleConnectModal } from './google-connect';
+import { withNetworkTimeout } from './network';
 import type { Article, ChatBackend, Conversation, Message, Provider } from './conversation';
 
 const VIEW = 'ai-handoff-chat';
-interface Settings { codexPath: string; codexModel: string; geminiPath: string; geminiModel: string }
+interface Settings { codexPath: string; codexModel: string; geminiPath: string; geminiModel: string; skillsFolder: string }
 interface Data { version: number; settings: Settings; sessions: Record<string, Conversation>; archives: Record<string, Conversation[]> }
-const defaults = (): Data => ({ version: 2, settings: { codexPath: '', codexModel: '', geminiPath: '', geminiModel: '' }, sessions: {}, archives: {} });
+const defaults = (): Data => ({ version: 2, settings: { codexPath: '', codexModel: '', geminiPath: '', geminiModel: '', skillsFolder: 'Skills' }, sessions: {}, archives: {} });
 
 export default class AIChatPlugin extends Plugin {
   data: Data = defaults();
   article?: Article;
   markdownView?: MarkdownView;
-  provider: Provider = 'codex';
+  provider: Provider = 'gemini';
   running?: { key: string; conversation: Conversation; answer: Message; status: string; backend: ChatBackend };
   private backend?: CodexBackend;
   private geminiBackend?: GeminiBackend;
@@ -26,6 +32,9 @@ export default class AIChatPlugin extends Plugin {
   private selectionDocuments = new WeakSet<Document>();
   private unloaded = false;
   private preparing = false;
+  private exporting = new Set<string>();
+  private googleClient?: GoogleDocsClient;
+  get busy() { return this.preparing || !!this.running; }
 
   async onload() {
     if (process.platform !== 'darwin') { new Notice('AI Handoff 公开测试版目前仅支持 macOS。', 10000); return; }
@@ -41,7 +50,10 @@ export default class AIChatPlugin extends Plugin {
     this.addCommand({ id: 'stop-response', name: '停止当前回答', callback: () => this.stop() });
     this.registerEvent(this.app.workspace.on('active-leaf-change', leaf => {
       if (leaf?.view instanceof MarkdownView) void this.attach(leaf.view);
+      else void this.syncArticle();
     }));
+    this.registerEvent(this.app.workspace.on('file-open', () => { void this.syncArticle(true); }));
+    this.registerEvent(this.app.workspace.on('layout-change', () => { void this.syncArticle(); }));
     this.registerEvent(this.app.workspace.on('editor-change', (_editor, info) => {
       if (info instanceof MarkdownView && info === this.markdownView) void this.attach(info, false);
     }));
@@ -60,6 +72,7 @@ export default class AIChatPlugin extends Plugin {
         const session = this.data.sessions[next]; if (session?.quote) session.quote.path = file.path;
       }
       if (this.article?.path === oldPath) { this.article.path = file.path; this.article.title = file instanceof TFile ? file.basename : file.name; }
+      for(const session of [...Object.values(this.data.sessions),...Object.values(this.data.archives).flat()]) for(const message of session.messages) if(message.savedNote===oldPath)message.savedNote=file.path;
       this.scheduleSave(); this.refresh();
     }));
     this.registerEditorExtension(EditorView.updateListener.of(update => {
@@ -67,13 +80,11 @@ export default class AIChatPlugin extends Plugin {
       const { from, to } = update.state.selection.main;
       if (to > from) this.acceptQuote(update.state.doc.sliceString(from, to), from, to);
     }));
-    this.app.workspace.onLayoutReady(() => {
-      const view = this.app.workspace.getActiveViewOfType(MarkdownView);
-      if (view) void this.attach(view);
-    });
+    this.app.workspace.onLayoutReady(() => { void this.syncArticle(); });
   }
   onunload() {
     if (process.platform !== 'darwin') return;
+    this.googleClient?.cancel();
     this.unloaded = true; window.clearTimeout(this.saveTimer); window.clearTimeout(this.renderTimer);
     if (this.running) this.running.answer.state = 'stopped';
     this.backend?.dispose(); this.geminiBackend?.dispose(); void this.persist().catch(() => new Notice('对话保存失败，请检查笔记库是否可写。'));
@@ -95,6 +106,22 @@ export default class AIChatPlugin extends Plugin {
     if (this.renderTimer) return;
     this.renderTimer = window.setTimeout(() => { this.renderTimer = undefined; this.refresh(); }, 100);
   }
+  async syncArticle(refreshText = false) {
+    if (this.unloaded) return;
+    const workspace = this.app.workspace;
+    const active = workspace.getActiveViewOfType(MarkdownView);
+    // The focused leaf may be our sidebar after startup/reload. Obsidian keeps
+    // the most recent main-area leaf separately, including pop-out windows.
+    const recent = workspace.getMostRecentLeaf()?.view;
+    const openViews = workspace.getLeavesOfType('markdown').map(leaf => leaf.view);
+    const remembered = this.markdownView && openViews.includes(this.markdownView) ? this.markdownView : undefined;
+    const view = active?.file ? active : recent instanceof MarkdownView && recent.file ? recent : remembered;
+    if (view?.file) {
+      if (refreshText || view !== this.markdownView || view.file.path !== this.article?.path) await this.attach(view);
+    } else if (this.article || this.markdownView) {
+      this.article = undefined; this.markdownView = undefined; this.refresh();
+    }
+  }
   async attach(view: MarkdownView, rerender = true) {
     if (!view.file) return;
     const file = view.file;
@@ -111,13 +138,13 @@ export default class AIChatPlugin extends Plugin {
       this.registerDomEvent(doc, 'keyup', event => { if (event.shiftKey) this.captureSelection(); });
     }
     const text = view.getMode() === 'source' ? view.editor.getValue() : await this.app.vault.read(file);
-    if (this.markdownView !== view || view.file?.path !== file.path) return;
+    if (this.unloaded || this.markdownView !== view || view.file?.path !== file.path) return;
     this.article = { title: file.basename, path: file.path, text };
     if (previous !== file.path || rerender) this.refresh();
   }
   async openChat() {
-    const view = this.app.workspace.getActiveViewOfType(MarkdownView);
-    if (view) { await this.attach(view); this.captureSelection(); }
+    await this.syncArticle(true);
+    this.captureSelection();
     let leaf = this.app.workspace.getLeavesOfType(VIEW)[0];
     if (!leaf) { leaf = this.app.workspace.getRightLeaf(false)!; await leaf.setViewState({ type: VIEW, active: true }); }
     await this.app.workspace.revealLeaf(leaf);
@@ -144,41 +171,95 @@ export default class AIChatPlugin extends Plugin {
   historyMenu(event: MouseEvent) {
     const current = this.session(); if (!current) return;
     const key = this.key(); const menu = new Menu();
-    menu.addItem(item => item.setTitle('新对话').setIcon('plus').setDisabled(!!this.running).onClick(() => {
+    menu.addItem(item => item.setTitle('新对话').setIcon('plus').setDisabled(this.busy).onClick(() => {
       (this.data.archives[key] ??= []).push(current); this.data.sessions[key] = makeConversation(this.provider);
       this.scheduleSave(); this.refresh();
     }));
     for (const session of [...(this.data.archives[key] ?? [])].reverse()) menu.addItem(item => item
       .setTitle(session.messages.find(m => m.role === 'user')?.text.slice(0, 36) ?? '空对话')
-      .setDisabled(!!this.running).onClick(() => {
+      .setDisabled(this.busy).onClick(() => {
         this.data.archives[key] = (this.data.archives[key] ?? []).filter(s => s.id !== session.id);
         this.data.archives[key].push(current); this.data.sessions[key] = session; this.scheduleSave(); this.refresh();
       }));
     menu.showAtMouseEvent(event);
   }
-  resetBackend() { if (this.running) throw new Error('请先停止当前回答再修改连接设置。'); this.backend?.dispose(); this.backend = undefined; this.geminiBackend?.dispose(); this.geminiBackend = undefined; }
+  resetBackend() { if (this.busy) throw new Error('请先停止当前回答再修改连接设置。'); this.backend?.dispose(); this.backend = undefined; this.geminiBackend?.dispose(); this.geminiBackend = undefined; }
   async stop() { if (this.running) { this.running.status = '正在停止…'; this.refresh(); await this.running.backend.stop(); } }
-  async send() {
+  getGoogleClient() {
+    if (!this.googleClient) {
+      const location = this.app.vault.adapter instanceof FileSystemAdapter ? this.app.vault.adapter.getBasePath() : this.app.vault.getName();
+      const key = 'ai-handoff-google-' + createHash('sha256').update(location).digest('hex').slice(0,16);
+      this.googleClient = new GoogleDocsClient(
+        () => { const saved=this.app.secretStorage.getSecret(key); if(!saved)return; try{return JSON.parse(saved) as GoogleCredentials;}catch{return;} },
+        value => this.app.secretStorage.setSecret(key,value?JSON.stringify(value):''),
+        async options => {
+          const body = options.body instanceof Uint8Array ? Uint8Array.from(options.body).buffer : options.body;
+          const response=await withNetworkTimeout(requestUrl({...options,body,throw:false}),90000);
+          let json:unknown;try{json=response.json;}catch{json={};}
+          return {status:response.status,json,headers:response.headers};
+        },
+        url => { window.open(url); },
+      );
+    }
+    return this.googleClient;
+  }
+  connectGoogle(onConnected:()=>void=()=>{}) { new GoogleConnectModal(this.app,this.getGoogleClient(),onConnected).open(); }
+  async saveAnswer(message:Message,sourcePath:string,destination:'note'|'google') {
+    if(message.role!=='assistant'||message.state!=='complete'||!message.text.trim())return;
+    const key=destination+':'+message.id;if(this.exporting.has(key))return;
+    this.exporting.add(key);
+    try {
+      const title=answerTitle(message.text,sourcePath.split('/').pop()?.replace(/\.md$/i,'')??'文章');
+      if(destination==='note') {
+        let file=message.savedNote?this.app.vault.getAbstractFileByPath(message.savedNote):null;
+        if(!(file instanceof TFile)) {
+          const path=await createAnswerNote(sourcePath,title,message.text,path=>!!this.app.vault.getAbstractFileByPath(path),(path,text)=>this.app.vault.create(path,text));
+          message.savedNote=path;await this.persist();file=this.app.vault.getAbstractFileByPath(path);this.refresh();
+        }
+        if(file instanceof TFile) { const saved=file;const existing=this.app.workspace.getLeavesOfType('markdown').find(leaf=>(leaf.view as MarkdownView).file?.path===saved.path);const leaf=existing??this.app.workspace.getLeaf('tab');await leaf.openFile(saved,{state:{mode:'source'}});await this.app.workspace.revealLeaf(leaf); }
+        return;
+      }
+      if(message.googleDoc) {window.open(message.googleDoc);return;}
+      const google=this.getGoogleClient();
+      if(!google.connected) {this.connectGoogle(()=>{void this.saveAnswer(message,sourcePath,'google');});return;}
+      new Notice('正在整理排版并保存到 Google 文档…');
+      const document=await answerDocx(message.text,title,href=>loadExportImage(this.app,sourcePath,href));
+      message.googleDoc=await google.save(title,document.data,message.id);
+      await this.persist();this.refresh();window.open(message.googleDoc);
+      new Notice(document.warnings.length?`已保存到 Google 文档。${document.warnings.length} 张图片未能嵌入，已保留原链接，请在文档中检查。`:'已保存到 Google 文档。',8000);
+    } catch(error) {new Notice(error instanceof Error?error.message:'保存失败，请重试。',10000);}
+    finally {this.exporting.delete(key);}
+  }
+  async send(preset?: string) {
     if (this.running || this.preparing) return;
     const session = this.session(), view = this.markdownView;
-    if (!session || !view || !session.draft.trim()) return;
+    if (!session || !view || !(preset ?? session.draft).trim()) return;
     this.preparing = true;
-    const question = session.draft, originalQuote = session.quote;
+    const question = preset ?? session.draft, originalQuote = preset ? undefined : session.quote;
+    this.refresh();
     let started = false;
     try {
       await this.attach(view, false);
       if (session !== this.session()) throw new Error('文章已切换，请在当前文章下重新发送。');
       const article = this.article!; const key = this.key();
-      const turn = buildTurn(article, question, session.quote, session.threadId ? session.contextHash : undefined);
+      const resolved = await resolveSkills(question, this.data.settings.skillsFolder, async path => {
+        const file = this.app.vault.getAbstractFileByPath(path);
+        return file instanceof TFile ? await this.app.vault.read(file) : undefined;
+      });
+      if (this.unloaded || session !== this.session()) throw new Error('文章或对话已切换，请重新发送。');
+      if (resolved.unavailable.length) new Notice(`未加载 Skill：${resolved.unavailable.join('、')}。请检查 Skills 文件夹设置；本轮保留原始标签继续对话。`, 6000);
+      const turn = buildTurn(article, resolved.question, originalQuote, session.threadId ? session.contextHash : undefined, resolved.skills);
       if (!(this.app.vault.adapter instanceof FileSystemAdapter)) throw new Error('需要本地桌面笔记库。');
       const cwd = join(this.app.vault.adapter.getBasePath(), this.manifest.dir!, 'runtime');
       const backend = this.provider === 'codex'
         ? (this.backend ??= new CodexBackend(findCodex(this.data.settings.codexPath), join(cwd, 'codex')))
         : (this.geminiBackend ??= new GeminiBackend(findGemini(this.data.settings.geminiPath), join(cwd, 'gemini')));
       const model = this.provider === 'codex' ? this.data.settings.codexModel : this.data.settings.geminiModel;
-      const user: Message = { id: randomUUID(), role: 'user', text: question.trim(), quote: session.quote, at: Date.now(), state: 'complete' };
+      const user: Message = { id: randomUUID(), role: 'user', text: question.trim(), quote: originalQuote, skills: resolved.skills.map(skill => skill.name), at: Date.now(), state: 'complete' };
       const answer: Message = { id: randomUUID(), role: 'assistant', text: '', at: Date.now() };
-      session.messages.push(user, answer); session.draft = ''; session.quote = undefined;
+      session.messages.push(user, answer);
+      if (!preset && session.draft === question) session.draft = '';
+      if (!preset && session.quote === originalQuote) session.quote = undefined;
       this.running = { key, conversation: session, answer, status: '正在连接…', backend };
       started = true; this.refresh(); await this.persist();
       const outcome = await backend.run({
@@ -195,8 +276,8 @@ export default class AIChatPlugin extends Plugin {
       if (started && this.running) {
         this.running.answer.state = 'error';
         this.running.answer.text += `${this.running.answer.text ? '\n\n' : ''}连接或回答失败：${message}`;
-        if (!session.draft) session.draft = question;
-        if (!session.quote) session.quote = originalQuote;
+        if (!preset && !session.draft) session.draft = question;
+        if (!preset && !session.quote) session.quote = originalQuote;
       } else new Notice(message, 9000);
     } finally {
       this.preparing = false;
@@ -211,6 +292,7 @@ export class ChatView extends ItemView {
   private articleTitleEl!: HTMLElement; private metaEl!: HTMLElement; private messagesEl!: HTMLElement;
   private quoteEl!: HTMLElement; private input!: HTMLTextAreaElement; private action!: HTMLButtonElement;
   private providerEl!: HTMLSelectElement;
+  private translateButton!: HTMLButtonElement;
   private statusEl!: HTMLElement; private messageComponent = new Component();
   private shownSession?: string; private messageSignature = '';
   constructor(leaf: WorkspaceLeaf, plugin: AIChatPlugin) { super(leaf); this.plugin = plugin; }
@@ -232,8 +314,11 @@ export class ChatView extends ItemView {
     this.metaEl = context.createDiv({ cls: 'ai-chat-meta' });
     this.messagesEl = this.contentEl.createDiv({ cls: 'ai-chat-messages', attr: { 'role': 'log', 'aria-label': '文章对话记录' } });
     const composer = this.contentEl.createDiv({ cls: 'ai-chat-composer' });
+    const shortcuts = composer.createDiv({ cls: 'ai-chat-shortcuts' });
+    this.translateButton = shortcuts.createEl('button', { text: '全文精翻', attr: { title: '调用 @article-translator 翻译完整文章', 'aria-label': '全文精翻' } });
+    this.translateButton.onclick = () => { void this.plugin.send('全文翻译这篇文章 @article-translator'); };
     this.quoteEl = composer.createDiv({ cls: 'ai-chat-quote' });
-    this.input = composer.createEl('textarea', { cls: 'ai-chat-input', attr: { placeholder: '围绕这篇文章提问…', 'aria-label': '输入关于文章的问题', rows: '3' } });
+    this.input = composer.createEl('textarea', { cls: 'ai-chat-input', attr: { placeholder: '围绕文章提问，或输入 @技能名…', 'aria-label': '输入关于文章的问题', rows: '3' } });
     this.input.oninput = () => { const session = this.plugin.session(); if (session) { session.draft = this.input.value; this.plugin.scheduleSave(); } this.updateAction(); };
     this.input.onkeydown = event => {
       if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); if (!this.plugin.running) void this.plugin.send(); }
@@ -248,7 +333,8 @@ export class ChatView extends ItemView {
   updateAction() {
     if (!this.action) return;
     this.action.textContent = this.plugin.running ? '停止' : '发送';
-    this.action.disabled = !this.plugin.running && (!this.plugin.article || !this.input.value.trim());
+    this.action.disabled = !this.plugin.running && (this.plugin.busy || !this.plugin.article || !this.input.value.trim());
+    this.translateButton.disabled = this.plugin.busy || !this.plugin.article;
   }
   renderQuote() {
     if (!this.quoteEl) return;
@@ -268,12 +354,12 @@ export class ChatView extends ItemView {
     this.articleTitleEl.title = article?.path ?? '';
     this.metaEl.textContent = article ? `全文上下文 · ${Array.from(article.text).length.toLocaleString()} 字符` : '左侧阅读，右侧讨论';
     this.providerEl.value = this.plugin.provider;
-    this.providerEl.disabled = !!running;
+    this.providerEl.disabled = this.plugin.busy;
     const changed = this.shownSession !== session?.id;
     if (changed || this.input.value !== (session?.draft ?? '')) this.input.value = session?.draft ?? '';
     this.shownSession = session?.id;
     this.input.disabled = !article;
-    this.statusEl.textContent = running ? (running.key === this.plugin.key() ? running.status : '另一篇文章正在回答…') : 'Enter 发送 · Shift+Enter 换行';
+    this.statusEl.textContent = running ? (running.key === this.plugin.key() ? running.status : '另一篇文章正在回答…') : article ? 'Enter 发送 · Shift+Enter 换行' : '请先在正文区域打开一篇 Markdown 文章';
     this.renderQuote(); this.updateAction();
     const signature = JSON.stringify([session?.id, session?.messages]);
     if (signature === this.messageSignature && !changed) return;
@@ -293,10 +379,22 @@ export class ChatView extends ItemView {
     for (const message of session?.messages ?? []) {
       const bubble = this.messagesEl.createDiv({ cls: `ai-chat-message is-${message.role}` });
       bubble.createDiv({ cls: 'ai-chat-role', text: message.role === 'user' ? '你' : (session?.provider === 'gemini' ? 'Gemini' : 'Codex') });
+      for (const name of message.skills ?? []) bubble.createSpan({ cls: 'ai-chat-skill-badge', text: `Skill: ${name}` });
       if (message.quote) bubble.createEl('blockquote', { text: message.quote.text, cls: 'ai-chat-sent-quote' });
       const body = bubble.createDiv({ cls: 'ai-chat-body' });
       if (message.role === 'assistant' && message.state === 'complete') void MarkdownRenderer.render(this.app, message.text, body, article?.path ?? '', this.messageComponent);
       else body.setText(message.text || '正在思考…');
+      if (message.role === 'assistant' && message.state === 'complete' && message.text.trim() && article) {
+        const actions=bubble.createDiv({cls:'ai-chat-answer-actions'});
+        const copy=actions.createEl('button',{text:'复制',attr:{'aria-label':'复制完整回答'}});
+        copy.onclick=()=>{void navigator.clipboard.writeText(message.text).then(()=>{new Notice('已复制完整 Markdown。');},()=>{new Notice('复制失败，请选中文字后使用系统复制。');});};
+        const save=(label:string,destination:'note'|'google')=>{
+          const button=actions.createEl('button',{text:label});
+          button.onclick=()=>{button.disabled=true;void this.plugin.saveAnswer(message,article.path,destination).finally(()=>{button.disabled=false;});};
+        };
+        save(message.savedNote?'打开已存笔记':'保存到 Obsidian','note');
+        save(message.googleDoc?'打开 Google 文档':'保存到 Google 文档','google');
+      }
       if (message.state === 'error' || message.state === 'stopped') bubble.createDiv({ cls: 'ai-chat-message-state', text: message.state === 'error' ? '本轮未完成 · 可以重新提问' : '已停止' });
     }
     if (nearBottom || changed) {
@@ -315,16 +413,18 @@ class ChatSettings extends PluginSettingTab {
       { key: 'codexModel', name: 'Codex 模型', desc: '留空沿用本机 Codex 默认模型。' },
       { key: 'geminiPath', name: 'Gemini 后端可执行文件', desc: '使用官方 Antigravity CLI（agy）。留空自动检测；需先在终端完成登录。' },
       { key: 'geminiModel', name: 'Gemini 模型', desc: '留空沿用 Antigravity CLI 默认模型，该默认值未必是 Gemini。' },
+      { key: 'skillsFolder', name: 'Skills 文件夹路径', desc: '笔记库内的相对路径，默认 Skills。发送 @文件名 时读取对应 Markdown，每次发送重新加载。' },
     ];
     return [
       ...entries.map(({ key, name, desc }) => ({ name, desc, render: (setting: Setting) => {
         setting.addText(input => input.setValue(this.plugin.data.settings[key]).onChange(value => {
-          if (this.plugin.running) { new Notice('请先停止回答，再修改连接设置。'); return; }
+          if (this.plugin.busy) { new Notice('请先停止回答，再修改连接设置。'); return; }
           this.plugin.resetBackend(); this.plugin.data.settings[key] = value; this.plugin.scheduleSave();
         }));
       } })),
-      { name: '数据与网络', desc: '发送时将文章全文、相对路径、引用和问题交给所选客户端及其模型服务。需要联网及可用账号，可能消耗付费额度。对话和草稿保存在插件 data.json；本地客户端另存会话。笔记库同步也可能同步这些数据。' },
-      { name: '阅读讨论模式', desc: '插件不提供笔记改写功能。图片、PDF 和双链目标暂不自动展开。详情见安装包的隐私说明。' },
+      { name: 'Google 文档', desc: '首次导入 Google Cloud 桌面 OAuth 客户端配置并授权，之后可一键保存回答。', render: (setting:Setting) => { setting.addButton(button=>button.setButtonText('连接 / 管理 Google').onClick(()=>this.plugin.connectGoogle())); } },
+      { name: '数据与网络', desc: '发送时将文章全文、相对路径、引用、命中的 Skill 规则和问题交给所选客户端及其模型服务。需要联网及可用账号，可能消耗付费额度。对话和草稿保存在插件 data.json；本地客户端另存会话。笔记库同步也可能同步这些数据。' },
+      { name: '阅读讨论模式', desc: '回答可保存为同目录的新笔记，原文不覆盖。Google 导出会上传回答及可读取的配图；首次需独立授权。发给 AI 的图片、PDF 和双链目标暂不自动展开。' },
     ];
   }
 }

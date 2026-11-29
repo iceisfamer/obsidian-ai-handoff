@@ -42,3 +42,78 @@ test('quote renders independently from draft and can be removed without losing d
  assert.equal(s.quote,undefined); assert.equal(s.draft,'这个判断合理吗？');
  await view.onClose();
 });
+test('translation shortcut submits the fixed command while preserving draft and quote', async () => {
+ const {view,s,plugin}=await setup(); s.draft='还没写完'; selectQuote(s,plugin.article,'第一阶段'); view.refresh();
+ const calls: string[]=[]; plugin.send=async (command: string)=>{calls.push(command);};
+ const button=view.contentEl.querySelector('[aria-label="全文精翻"]'); button.click();
+ assert.deepEqual(calls,['全文翻译这篇文章 @article-translator']);
+ assert.equal(s.draft,'还没写完'); assert.equal(s.quote?.text,'第一阶段');
+ plugin.busy=true; view.refresh(); assert.equal(button.disabled,true); button.click(); assert.equal(calls.length,1);
+ await view.onClose();
+});
+test('successful skill names render as text badges and old messages remain compatible', async () => {
+ const {view,s}=await setup();
+ s.messages.push({id:'1',role:'user',text:'翻译 @article-translator',skills:['article-translator'],at:1});
+ s.messages.push({id:'2',role:'assistant',text:'旧消息',at:2,state:'complete'});
+ view.refresh();
+ assert.equal(view.contentEl.querySelector('.ai-chat-skill-badge').textContent,'Skill: article-translator');
+ assert.ok(view.contentEl.textContent.includes('旧消息')); await view.onClose();
+});
+
+const contextSetup = async () => {
+ const { default: PluginClass } = await import(new URL('../.dev/test/view.mjs', import.meta.url).href);
+ const plugin: any = new PluginClass();
+ let ViewClass: any;
+ const views = new Map<string, any>();
+ const state = { active: '', recent: 'note-a', open: ['note-a', 'note-b'] };
+ const view = (key: string) => {
+  if (!key) return undefined;
+  if (!views.has(key)) { const v = new ViewClass(); v.file = { path: key + '.md' }; views.set(key,v); }
+  return views.get(key);
+ };
+ plugin.app = { workspace: {
+  getActiveViewOfType: (type: any) => { ViewClass=type; return view(state.active) ?? null; },
+  getMostRecentLeaf: () => state.recent ? {view:view(state.recent)} : null,
+  getLeavesOfType: () => state.open.map(key=>({view:view(key)})),
+ } };
+ const attached: string[]=[];
+ plugin.attach = async (v: any) => { attached.push(v.file.path); plugin.markdownView=v; plugin.article={path:v.file.path,title:v.file.path,text:'正文'}; };
+ plugin.refresh = () => {};
+ return {plugin,state,attached,view};
+};
+test('sidebar-focused startup recovers the most recent article without a click on the editor', async () => {
+ const {plugin,attached}=await contextSetup();
+ await plugin.syncArticle(); assert.equal(plugin.article.path,'note-a.md'); assert.deepEqual(attached,['note-a.md']);
+ await plugin.syncArticle(); assert.equal(attached.length,1); // layout changes must not keep rereading the note
+});
+test('article focus wins, sidebar focus preserves context, and same-leaf file changes reattach', async () => {
+ const {plugin,state,view,attached}=await contextSetup();state.active='note-b';
+ await plugin.syncArticle();assert.equal(plugin.article.path,'note-b.md');
+ state.active='';state.recent='note-b';await plugin.syncArticle();assert.equal(attached.length,1);
+ view('note-b').file={path:'new-note.md'};await plugin.syncArticle(true);assert.equal(plugin.article.path,'new-note.md');
+});
+test('closed notes clear stale context and no-note startup remains safe', async () => {
+ const {plugin,state}=await contextSetup();await plugin.syncArticle();
+ state.open=[];state.recent='';await plugin.syncArticle();assert.equal(plugin.article,undefined);assert.equal(plugin.markdownView,undefined);
+ await plugin.syncArticle();assert.equal(plugin.article,undefined);
+});
+test('composer recovers when context arrives and explains a genuinely missing note', async () => {
+ const {plugin,view}=await setup();const article=plugin.article;plugin.article=undefined;view.refresh();
+ assert.equal(view.contentEl.querySelector('textarea').disabled,true);
+ assert.match(view.contentEl.querySelector('.ai-chat-status').textContent,/打开一篇 Markdown/);
+ plugin.article=article;view.refresh();
+ assert.equal(view.contentEl.querySelector('textarea').disabled,false);
+ assert.equal(view.contentEl.querySelector('[aria-label="全文精翻"]').disabled,false);await view.onClose();
+});
+
+test('completed answers expose copy and both save actions; incomplete output cannot be exported',async()=>{
+ const {plugin,s,view}=await setup();const calls:any[]=[];
+ plugin.saveAnswer=async (...args:any[])=>{calls.push(args);};
+ s.messages.push({id:'done',role:'assistant',text:'# Complete',at:1,state:'complete'},{id:'partial',role:'assistant',text:'Partial',at:2,state:'stopped'});view.refresh();
+ assert.equal(view.contentEl.querySelectorAll('.ai-chat-answer-actions').length,1);
+ const buttons=[...view.contentEl.querySelector('.ai-chat-answer-actions').querySelectorAll('button')] as any[];
+ assert.deepEqual(buttons.map(b=>b.textContent),['复制','保存到 Obsidian','保存到 Google 文档']);
+ buttons[1].click();buttons[2].click();await Promise.resolve();
+ assert.equal(calls[0][0].id,'done');assert.equal(calls[0][1],'test.md');assert.equal(calls[0][2],'note');assert.equal(calls[1][2],'google');
+ await view.onClose();
+});

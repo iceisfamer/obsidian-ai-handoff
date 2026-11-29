@@ -1,10 +1,10 @@
 # Privacy and data handling
 
-AI Handoff 0.3.0 · 2026-11-24 · Maintainer: cybrea
+AI Handoff 0.5.0 · 2026-11-29 · Maintainer: cybrea
 
 ## Data flow
 
-Opening the sidebar or selecting text does not submit a model request. Pressing Send starts the selected local CLI and supplies the user's question. The first turn, and any turn after a note changes, includes its title, vault-relative path, and complete current Markdown. A selected quote is included when present. Follow-up turns reuse the CLI conversation, so earlier note content remains available to the service even after the local note changes.
+Opening the sidebar or selecting text does not submit a model request. Pressing Send or the full-translation shortcut starts the selected local CLI and supplies the user's question. The first turn, and any turn after a note changes, includes its title, vault-relative path, and complete current Markdown. A selected quote is included when present (the full-translation shortcut does not attach a pending quote). When a message invokes a local Skill, the complete matching Markdown file is sent as prefixed instructions, together with the full current note even if unchanged. Skills are read only from the configured vault-relative folder when explicitly mentioned. Successful Skill names are stored on the user message; the local CLI conversation can retain their contents. Follow-up turns reuse the CLI conversation, so earlier note content remains available to the service even after the local note changes.
 
 The local CLI connects to its configured service. Default integrations are Codex/OpenAI and Antigravity/Google; a user's CLI settings or environment may configure other models, providers, billing, or endpoints. The plugin does not route these requests through a maintainer-operated server. It does not scan the vault for model context or automatically expand linked notes or attachments.
 
@@ -43,3 +43,9 @@ Stop any active response and disable AI Handoff. To remove plugin chat data and 
 ## Reporting a problem
 
 Use the [repository issue tracker](https://github.com/iceisfamer/obsidian-ai-handoff/issues) for non-sensitive bug reports. Share synthetic reproduction notes and redacted error text. Do not post `data.json`, full CLI logs, access tokens, authorization codes, or private notes in public issues.
+
+## Explicit answer exports
+
+Save to Obsidian writes the complete answer to a new note beside its source; it does not overwrite the source. Copy writes the answer Markdown to the system clipboard. Save to Google Docs uploads the answer and supported referenced images to Google Drive, requesting conversion to a native Google Doc. External images are fetched from their linked hosts on export; missing or unsupported images remain links. Exporting does not publish or share the document with other users.
+
+Google authentication uses the user's own Desktop OAuth client with PKCE, a temporary loopback listener (closed on completion, cancellation, or after 15 minutes), and the drive.file scope. Client configuration and refresh/access tokens are stored through Obsidian SecretStorage, not plugin data.json. SecretStorage follows Obsidian's storage and sync behavior; the plugin does not promise separate hardware-backed encryption. Disconnect removes this plugin's locally stored authorization; revoke the app in your Google Account to revoke server-side consent. Saved note paths and Google document URLs remain in conversation data, and Google/client services apply their own retention policies.

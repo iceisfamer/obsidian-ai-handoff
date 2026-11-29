@@ -23,11 +23,11 @@ assert len(manifest['description']) <= 250 and manifest['description'].endswith(
 assert len((ROOT / 'main.js').read_bytes()) > 1000, 'Build first'
 
 runtime = ['main.js', 'manifest.json', 'styles.css']
-docs = ['README.md', 'README.zh-CN.md', 'LICENSE', 'PRIVACY.md', 'CHANGELOG.md', 'VALIDATION.md', 'RELEASE_NOTES.md']
+docs = ['README.md', 'README.zh-CN.md', 'LICENSE', 'PRIVACY.md', 'CHANGELOG.md', 'VALIDATION.md', 'RELEASE_NOTES.md', 'SKILLS_VALIDATION.md', 'EXPORT_VALIDATION.md', 'THIRD_PARTY_NOTICES.md', 'GOOGLE_DOCS_SETUP.md', 'MARKETPLACE_SUBMISSION.md']
 source_root = ['.gitignore', 'package.json', 'package-lock.json', 'tsconfig.json', 'eslint.config.mjs',
                'manifest.json', 'versions.json', 'styles.css', 'RELEASING.md'] + docs
 source = [ROOT / name for name in source_root]
-for folder in ['src', 'tests', 'scripts', '.github']:
+for folder in ['src', 'tests', 'scripts', '.github', 'examples']:
     source.extend(p for p in (ROOT / folder).rglob('*') if p.is_file() and p.suffix != '.pyc' and '__pycache__' not in p.parts)
 source = sorted(set(source))
 
@@ -55,7 +55,7 @@ try:
                 archive.writestr(info, path.read_bytes())
     install_zip = f'ai-handoff-{version}-macos.zip'
     source_zip = f'ai-handoff-{version}-source.zip'
-    write_zip(stage / install_zip, [(ROOT / name, 'ai-handoff/' + name) for name in runtime + docs])
+    write_zip(stage / install_zip, [(ROOT / name, 'ai-handoff/' + name) for name in runtime + docs + ['examples/Skills/article-translator.md']])
     write_zip(stage / source_zip, [(path, 'ai-handoff-source/' + path.relative_to(ROOT).as_posix()) for path in source])
     checksums = []
     for path in sorted(stage.iterdir()):

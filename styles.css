@@ -30,3 +30,12 @@
 .ai-chat button:focus-visible, .ai-chat textarea:focus-visible { outline:2px solid var(--interactive-accent); outline-offset:2px; }
 /* Obsidian's floating status bar overlaps the lower-right sidebar. */
 .ai-chat-composer { padding-bottom:calc(12px + var(--status-bar-height, 24px)); }
+
+.ai-chat-shortcuts { display:flex; gap:8px; margin-bottom:8px; }
+.ai-chat-shortcuts button { font-size:var(--font-ui-small); height:28px; }
+.ai-chat-skill-badge { display:inline-block; margin:0 6px 7px 0; padding:2px 7px; border-radius:5px; background:var(--background-secondary); color:var(--text-muted); font-size:var(--font-ui-smaller); overflow-wrap:anywhere; }
+
+.ai-chat-body, .ai-chat-body * { user-select:text; -webkit-user-select:text; }
+.ai-chat-answer-actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:12px; }
+.ai-chat-answer-actions button { font-size:var(--font-ui-smaller); padding:5px 9px; height:auto; }
+.ai-chat-file-input { display:none; }
